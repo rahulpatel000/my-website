@@ -1,0 +1,562 @@
+"""
+Scholarship Management System (Paperless) – Minimal Demo
+Single-file Flask app with SQLite + basic HTML templates.
+
+Features
+- Roles: student, institute, admin
+- Register/Login/Logout
+- Student: create application, upload docs, track status
+- Institute: verify (approve/reject with remark)
+- Admin: final approve/reject with remark + simple stats
+
+Run
+1) pip install flask
+2) python app.py
+3) Open http://127.0.0.1:5000
+
+Seeded test accounts (created on first run):
+- Student:   student@example.com / pass123
+- Institute: institute@example.com / pass123
+- Admin:     admin@example.com / pass123
+
+Note: For hackathon demo only (minimal validation/security). DO NOT use in production as-is.
+"""
+from flask import Flask, request, redirect, url_for, session, send_from_directory
+from flask import render_template_string, flash
+import os, sqlite3, json, datetime
+from werkzeug.utils import secure_filename
+
+APP_TITLE = "Scholarship Management System"
+UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), "uploads")
+ALLOWED_EXTENSIONS = {"pdf", "png", "jpg", "jpeg"}
+DB_PATH = os.path.join(os.path.dirname(__file__), "app.db")
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = "dev-secret"  # change for real use
+app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+#############################
+# Helpers
+#############################
+
+def allowed_file(filename):
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = db()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT UNIQUE,
+            password TEXT,
+            role TEXT CHECK(role IN ('student','institute','admin'))
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS applications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER,
+            full_name TEXT,
+            course TEXT,
+            income TEXT,
+            marks TEXT,
+            docs_json TEXT, -- JSON list of uploaded filenames
+            status TEXT DEFAULT 'Submitted',
+            institute_remark TEXT,
+            admin_remark TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            FOREIGN KEY(student_id) REFERENCES users(id)
+        );
+        """
+    )
+    conn.commit()
+
+    # Seed users if missing
+    def ensure_user(email, password, role):
+        cur.execute("SELECT id FROM users WHERE email=?", (email,))
+        if not cur.fetchone():
+            cur.execute("INSERT INTO users(email,password,role) VALUES (?,?,?)", (email, password, role))
+            conn.commit()
+    ensure_user("student@example.com", "pass123", "student")
+    ensure_user("institute@example.com", "pass123", "institute")
+    ensure_user("admin@example.com", "pass123", "admin")
+    conn.close()
+
+init_db()
+
+#############################
+# Templates (very small, inline)
+#############################
+BASE_HTML = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }}</title>
+  <style>
+    body{font-family: system-ui, Arial, sans-serif; margin:20px; background:#f6f7fb}
+    .nav{display:flex; gap:10px; align-items:center; margin-bottom:18px}
+    .card{background:#fff; border-radius:14px; padding:16px; box-shadow:0 3px 10px rgba(0,0,0,.06);}
+    .btn{display:inline-block; padding:8px 12px; border-radius:10px; text-decoration:none; border:1px solid #ddd}
+    .btn.primary{background:#0b5; color:#fff; border-color:#0b5}
+    .btn.warn{background:#e33; color:#fff; border-color:#e33}
+    input,select,textarea{padding:8px; border:1px solid #bbb; border-radius:8px; width:100%; box-sizing:border-box}
+    label{font-weight:600;}
+    table{width:100%; border-collapse:collapse}
+    th,td{padding:8px; border-bottom:1px solid #eee; text-align:left}
+    .status{padding:4px 8px; border-radius:8px; background:#eef}
+    .grid{display:grid; grid-template-columns: repeat(auto-fit,minmax(260px,1fr)); gap:12px}
+    .muted{color:#666}
+    .topbar{display:flex; justify-content:space-between; align-items:center}
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h2>{{ app_title }}</h2>
+    <div class="nav">
+      {% if session.get('user') %}
+        <span>Logged in: <b>{{ session['user']['email'] }}</b> ({{ session['user']['role'] }})</span>
+        <a class="btn" href="{{ url_for('home') }}">Home</a>
+        {% if session['user']['role']=='student' %}
+          <a class="btn" href="{{ url_for('student_dashboard') }}">Student</a>
+        {% elif session['user']['role']=='institute' %}
+          <a class="btn" href="{{ url_for('institute_dashboard') }}">Institute</a>
+        {% elif session['user']['role']=='admin' %}
+          <a class="btn" href="{{ url_for('admin_dashboard') }}">Admin</a>
+        {% endif %}
+        <a class="btn warn" href="{{ url_for('logout') }}">Logout</a>
+      {% else %}
+        <a class="btn" href="{{ url_for('login') }}">Login</a>
+        <a class="btn" href="{{ url_for('register') }}">Register</a>
+      {% endif %}
+    </div>
+  </div>
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      <div class="card" style="border-left:4px solid #09f">{{ messages[0] }}</div>
+    {% endif %}
+  {% endwith %}
+  <div class="card">
+    {% block content %}{% endblock %}
+  </div>
+</body>
+</html>
+"""
+
+HOME_HTML = """
+{% extends 'base.html' %}
+{% block content %}
+  <h3>Welcome 👋</h3>
+  <p class="muted">Minimal demo for a Paperless Scholarship system with three roles.</p>
+  <div class="grid">
+    <div class="card">
+      <h4>Student</h4>
+      <p>Apply for scholarship, upload documents, track status.</p>
+      <a class="btn primary" href="{{ url_for('student_dashboard') }}">Go to Student</a>
+    </div>
+    <div class="card">
+      <h4>Institute</h4>
+      <p>Verify student applications and add remarks.</p>
+      <a class="btn primary" href="{{ url_for('institute_dashboard') }}">Go to Institute</a>
+    </div>
+    <div class="card">
+      <h4>Admin</h4>
+      <p>Final approval and basic analytics.</p>
+      <a class="btn primary" href="{{ url_for('admin_dashboard') }}">Go to Admin</a>
+    </div>
+  </div>
+{% endblock %}
+"""
+
+LOGIN_HTML = """
+{% extends 'base.html' %}
+{% block content %}
+  <h3>Login</h3>
+  <form method="post" class="grid">
+    <div>
+      <label>Email</label>
+      <input name="email" placeholder="you@example.com" required />
+    </div>
+    <div>
+      <label>Password</label>
+      <input type="password" name="password" required />
+    </div>
+    <div>
+      <label>Role</label>
+      <select name="role">
+        <option value="student">Student</option>
+        <option value="institute">Institute</option>
+        <option value="admin">Admin</option>
+      </select>
+    </div>
+    <div>
+      <button class="btn primary" type="submit">Login</button>
+    </div>
+  </form>
+  <p class="muted">Demo creds – student@example.com / institute@example.com / admin@example.com with password <b>pass123</b></p>
+{% endblock %}
+"""
+
+REGISTER_HTML = """
+{% extends 'base.html' %}
+{% block content %}
+  <h3>Register (Student)</h3>
+  <form method="post" class="grid">
+    <div>
+      <label>Email</label>
+      <input name="email" required />
+    </div>
+    <div>
+      <label>Password</label>
+      <input type="password" name="password" required />
+    </div>
+    <button class="btn primary" type="submit">Create Account</button>
+  </form>
+  <p class="muted">Only students can self-register in this demo. Institute/Admin are pre-seeded.</p>
+{% endblock %}
+"""
+
+STUDENT_HTML = """
+{% extends 'base.html' %}
+{% block content %}
+  <h3>Student Dashboard</h3>
+  {% if app_row %}
+    <p>Status: <span class="status">{{ app_row['status'] }}</span></p>
+    <p><b>Remarks</b></p>
+    <ul>
+      <li>Institute: {{ app_row['institute_remark'] or '-' }}</li>
+      <li>Admin: {{ app_row['admin_remark'] or '-' }}</li>
+    </ul>
+    <p><b>Application Details</b></p>
+    <table>
+      <tr><th>Name</th><td>{{ app_row['full_name'] }}</td></tr>
+      <tr><th>Course</th><td>{{ app_row['course'] }}</td></tr>
+      <tr><th>Family Income</th><td>{{ app_row['income'] }}</td></tr>
+      <tr><th>Marks (%)</th><td>{{ app_row['marks'] }}</td></tr>
+      <tr><th>Submitted</th><td>{{ app_row['created_at'] }}</td></tr>
+    </table>
+    <p><b>Documents</b></p>
+    <ul>
+      {% for f in docs %}
+        <li><a href="{{ url_for('uploaded_file', filename=f) }}" target="_blank">{{ f }}</a></li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <form method="post" enctype="multipart/form-data" class="grid">
+      <div>
+        <label>Full Name</label>
+        <input name="full_name" required />
+      </div>
+      <div>
+        <label>Course</label>
+        <input name="course" placeholder="B.Tech CSE" required />
+      </div>
+      <div>
+        <label>Annual Family Income</label>
+        <input name="income" placeholder="e.g., 200000" required />
+      </div>
+      <div>
+        <label>Marks (%)</label>
+        <input name="marks" placeholder="e.g., 82" required />
+      </div>
+      <div>
+        <label>Upload Documents (PDF/JPG/PNG) – multiple</label>
+        <input type="file" name="docs" multiple />
+      </div>
+      <button class="btn primary" type="submit">Submit Application</button>
+    </form>
+  {% endif %}
+{% endblock %}
+"""
+
+INSTITUTE_HTML = """
+{% extends 'base.html' %}
+{% block content %}
+  <h3>Institute Dashboard</h3>
+  {% if not rows %}
+    <p class="muted">No applications awaiting verification.</p>
+  {% else %}
+    <table>
+      <tr><th>ID</th><th>Student</th><th>Course</th><th>Marks</th><th>Docs</th><th>Status</th><th>Action</th></tr>
+      {% for r in rows %}
+        <tr>
+          <td>{{ r['id'] }}</td>
+          <td>{{ r['full_name'] }}</td>
+          <td>{{ r['course'] }}</td>
+          <td>{{ r['marks'] }}</td>
+          <td>
+            {% for f in (json.loads(r['docs_json']) if r['docs_json'] else []) %}
+              <a href="{{ url_for('uploaded_file', filename=f) }}" target="_blank">{{ f }}</a>{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </td>
+          <td><span class="status">{{ r['status'] }}</span></td>
+          <td>
+            <form method="post" action="{{ url_for('institute_action', app_id=r['id']) }}">
+              <input name="remark" placeholder="Remark" />
+              <select name="decision">
+                <option value="Verified">Verify</option>
+                <option value="Rejected">Reject</option>
+              </select>
+              <button class="btn primary" type="submit">Submit</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+{% endblock %}
+"""
+
+ADMIN_HTML = """
+{% extends 'base.html' %}
+{% block content %}
+  <h3>Admin Dashboard</h3>
+  <div class="grid">
+    <div class="card">
+      <h4>Stats</h4>
+      <ul>
+        <li>Total: {{ stats['total'] }}</li>
+        <li>Submitted: {{ stats['submitted'] }}</li>
+        <li>Verified: {{ stats['verified'] }}</li>
+        <li>Approved: {{ stats['approved'] }}</li>
+        <li>Rejected: {{ stats['rejected'] }}</li>
+      </ul>
+    </div>
+  </div>
+  <h4>Pending Final Approval</h4>
+  {% if not rows %}
+    <p class="muted">No verified applications.</p>
+  {% else %}
+    <table>
+      <tr><th>ID</th><th>Name</th><th>Course</th><th>Marks</th><th>Docs</th><th>Status</th><th>Action</th></tr>
+      {% for r in rows %}
+        <tr>
+          <td>{{ r['id'] }}</td>
+          <td>{{ r['full_name'] }}</td>
+          <td>{{ r['course'] }}</td>
+          <td>{{ r['marks'] }}</td>
+          <td>
+            {% for f in (json.loads(r['docs_json']) if r['docs_json'] else []) %}
+              <a href="{{ url_for('uploaded_file', filename=f) }}" target="_blank">{{ f }}</a>{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </td>
+          <td><span class="status">{{ r['status'] }}</span></td>
+          <td>
+            <form method="post" action="{{ url_for('admin_action', app_id=r['id']) }}">
+              <input name="remark" placeholder="Remark" />
+              <select name="decision">
+                <option value="Approved">Approve</option>
+                <option value="Rejected">Reject</option>
+              </select>
+              <button class="btn primary" type="submit">Submit</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+  {% endif %}
+{% endblock %}
+"""
+
+#############################
+# Templating setup
+#############################
+from jinja2 import DictLoader
+app.jinja_loader = DictLoader({
+    'base.html': BASE_HTML,
+    'home.html': HOME_HTML,
+    'login.html': LOGIN_HTML,
+    'register.html': REGISTER_HTML,
+    'student.html': STUDENT_HTML,
+    'institute.html': INSTITUTE_HTML,
+    'admin.html': ADMIN_HTML,
+})
+
+#############################
+# Routes
+#############################
+@app.route('/')
+def home():
+    return render_template_string(HOME_HTML, title=APP_TITLE, app_title=APP_TITLE)
+
+@app.route('/login', methods=['GET','POST'])
+def login():
+    if request.method == 'POST':
+        email = request.form.get('email','').strip().lower()
+        pw = request.form.get('password','')
+        role = request.form.get('role','student')
+        conn = db()
+        cur = conn.cursor()
+        cur.execute("SELECT id,email,password,role FROM users WHERE email=? AND role=?", (email, role))
+        row = cur.fetchone()
+        conn.close()
+        if row and row['password'] == pw:
+            session['user'] = {'id': row['id'], 'email': row['email'], 'role': row['role']}
+            flash('Logged in successfully!')
+            return redirect(url_for('home'))
+        flash('Invalid credentials')
+    return render_template_string(LOGIN_HTML, title=f"Login – {APP_TITLE}", app_title=APP_TITLE)
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    flash('Logged out')
+    return redirect(url_for('home'))
+
+@app.route('/register', methods=['GET','POST'])
+def register():
+    if request.method == 'POST':
+        email = request.form.get('email','').strip().lower()
+        pw = request.form.get('password','')
+        if not email or not pw:
+            flash('Email and password required')
+            return redirect(url_for('register'))
+        conn = db()
+        cur = conn.cursor()
+        try:
+            cur.execute("INSERT INTO users(email,password,role) VALUES (?,?,?)", (email, pw, 'student'))
+            conn.commit()
+            flash('Account created. Please login.')
+            return redirect(url_for('login'))
+        except sqlite3.IntegrityError:
+            flash('Email already exists')
+        finally:
+            conn.close()
+    return render_template_string(REGISTER_HTML, title=f"Register – {APP_TITLE}", app_title=APP_TITLE)
+
+@app.route('/uploads/<path:filename>')
+def uploaded_file(filename):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+# Student
+@app.route('/student', methods=['GET','POST'])
+def student_dashboard():
+    if not session.get('user') or session['user']['role'] != 'student':
+        flash('Login as student to continue')
+        return redirect(url_for('login'))
+    uid = session['user']['id']
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM applications WHERE student_id=? ORDER BY id DESC LIMIT 1", (uid,))
+    app_row = cur.fetchone()
+    if request.method == 'POST' and not app_row:
+        full_name = request.form.get('full_name')
+        course = request.form.get('course')
+        income = request.form.get('income')
+        marks = request.form.get('marks')
+        files = request.files.getlist('docs')
+        saved = []
+        for f in files:
+            if f and f.filename and allowed_file(f.filename):
+                fn = secure_filename(f.filename)
+                # ensure unique filename
+                fn = f"{datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')}_{fn}"
+                f.save(os.path.join(app.config['UPLOAD_FOLDER'], fn))
+                saved.append(fn)
+        now = datetime.datetime.utcnow().isoformat()
+        cur.execute(
+            """
+            INSERT INTO applications(student_id,full_name,course,income,marks,docs_json,status,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (uid, full_name, course, income, marks, json.dumps(saved), 'Submitted', now, now)
+        )
+        conn.commit()
+        flash('Application submitted!')
+        return redirect(url_for('student_dashboard'))
+    conn.close()
+    docs = json.loads(app_row['docs_json']) if app_row and app_row['docs_json'] else []
+    return render_template_string(STUDENT_HTML, title=f"Student – {APP_TITLE}", app_title=APP_TITLE, app_row=app_row, docs=docs)
+
+# Institute
+@app.route('/institute')
+def institute_dashboard():
+    if not session.get('user') or session['user']['role'] != 'institute':
+        flash('Login as institute to continue')
+        return redirect(url_for('login'))
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM applications WHERE status IN ('Submitted','Rejected') ORDER BY created_at DESC")
+    rows = cur.fetchall()
+    conn.close()
+    return render_template_string(INSTITUTE_HTML, title=f"Institute – {APP_TITLE}", app_title=APP_TITLE, rows=rows, json=json)
+
+@app.route('/institute/action/<int:app_id>', methods=['POST'])
+def institute_action(app_id):
+    if not session.get('user') or session['user']['role'] != 'institute':
+        flash('Unauthorized')
+        return redirect(url_for('login'))
+    decision = request.form.get('decision')  # Verified or Rejected
+    remark = request.form.get('remark')
+    if decision not in ('Verified', 'Rejected'):
+        flash('Invalid decision')
+        return redirect(url_for('institute_dashboard'))
+    conn = db()
+    cur = conn.cursor()
+    now = datetime.datetime.utcnow().isoformat()
+    cur.execute("UPDATE applications SET status=?, institute_remark=?, updated_at=? WHERE id=?",
+                (decision, remark, now, app_id))
+    conn.commit()
+    conn.close()
+    flash('Updated successfully')
+    return redirect(url_for('institute_dashboard'))
+
+# Admin
+@app.route('/admin')
+def admin_dashboard():
+    if not session.get('user') or session['user']['role'] != 'admin':
+        flash('Login as admin to continue')
+        return redirect(url_for('login'))
+    conn = db()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) as c FROM applications")
+    total = cur.fetchone()[0]
+    def count(status):
+        cur.execute("SELECT COUNT(*) FROM applications WHERE status=?", (status,))
+        return cur.fetchone()[0]
+    stats = {
+        'total': total,
+        'submitted': count('Submitted'),
+        'verified': count('Verified'),
+        'approved': count('Approved'),
+        'rejected': count('Rejected'),
+    }
+    cur.execute("SELECT * FROM applications WHERE status='Verified' ORDER BY updated_at DESC")
+    rows = cur.fetchall()
+    conn.close()
+    return render_template_string(ADMIN_HTML, title=f"Admin – {APP_TITLE}", app_title=APP_TITLE, rows=rows, stats=stats, json=json)
+
+@app.route('/admin/action/<int:app_id>', methods=['POST'])
+def admin_action(app_id):
+    if not session.get('user') or session['user']['role'] != 'admin':
+        flash('Unauthorized')
+        return redirect(url_for('login'))
+    decision = request.form.get('decision')  # Approved or Rejected
+    remark = request.form.get('remark')
+    if decision not in ('Approved', 'Rejected'):
+        flash('Invalid decision')
+        return redirect(url_for('admin_dashboard'))
+    conn = db()
+    cur = conn.cursor()
+    now = datetime.datetime.utcnow().isoformat()
+    cur.execute("UPDATE applications SET status=?, admin_remark=?, updated_at=? WHERE id=?",
+                (decision, remark, now, app_id))
+    conn.commit()
+    conn.close()
+    flash('Final decision saved')
+    return redirect(url_for('admin_dashboard'))
+
+if __name__ == '__main__':
+    app.run(debug=True)
